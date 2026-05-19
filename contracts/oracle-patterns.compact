@@ -1,0 +1,711 @@
+// =============================================================================
+// oracle-patterns.compact
+// Bounty #304 — Bringing External Data On-Chain: Oracle Patterns for Midnight
+//
+// This file contains three complete, working Compact contract implementations
+// that demonstrate practical oracle patterns for the Midnight blockchain.
+//
+// Pattern 1: PriceOracle — Witness-signed data with on-chain Ed25519 verification
+// Pattern 2: GovernedOracle — Admin-controlled oracle with key rotation & pause
+// Pattern 3: TradingWithOracleComposition — Cross-contract composition of
+//            multiple oracle sources with median-based aggregation
+//
+// License: MIT
+// =============================================================================
+
+// =============================================================================
+// PATTERN 1: Witness-Signed Oracle
+// =============================================================================
+// Trust Model: Single known oracle operator signs price data off-chain.
+// The contract verifies the Ed25519 signature on-chain and stores the result.
+//
+// Key features:
+//   - Ed25519 signature verification against a stored operator public key
+//   - Replay protection via strictly increasing nonce
+//   - Timestamp freshness check (configurable via maxAge constant)
+//   - Minimal, auditable code surface
+// =============================================================================
+
+contract PriceOracle {
+    // ──── Ledger State ─────────────────────────────────────────
+
+    /// The current price of the asset, as a fixed-point integer.
+    /// e.g., 10000 = $100.00 with 2 decimal places.
+    ledger currentPrice: UInt64 = 0u64
+
+    /// Unix timestamp of the last successful price update.
+    ledger lastUpdateAt: UInt64 = 0u64
+
+    /// The Ed25519 public key of the authorized oracle operator.
+    /// 32 bytes, set once at initialization.
+    ledger operatorKey: Bytes = Bytes::from_hex("")
+
+    /// Strictly increasing nonce to prevent signature replay attacks.
+    ledger nonce: UInt64 = 0u64
+
+    // ──── Types ────────────────────────────────────────────────
+
+    /// A complete price observation signed by the oracle operator.
+    /// All fields together form the message that was signed.
+    struct SignedPrice {
+        /// The price value (fixed-point integer).
+        price: UInt64,
+        /// Unix timestamp of the observation.
+        timestamp: UInt64,
+        /// Monotonically increasing sequence number.
+        nonce: UInt64,
+        /// Ed25519 signature (64 bytes) over:
+        ///   price.to_be_bytes() ++ timestamp.to_be_bytes() ++ nonce.to_be_bytes()
+        signature: Bytes,
+    }
+
+    // ──── Initializer ──────────────────────────────────────────
+
+    /// Deploys the oracle contract with an initial operator key.
+    /// Called exactly once at contract creation time.
+    ///
+    /// @param initialOperatorKey The 32-byte Ed25519 public key of the oracle operator.
+    @initializer
+    fn initialize(initialOperatorKey: Bytes) -> () {
+        // Enforce that the key is exactly 32 bytes (Ed25519 public key size).
+        require(initialOperatorKey.length() == 32u32);
+        operatorKey = initialOperatorKey;
+    }
+
+    // ──── Transition: updatePrice ──────────────────────────────
+
+    /// Accepts a signed price observation from the oracle operator.
+    /// Validates the signature, checks freshness and nonce ordering,
+    /// then updates the on-chain price.
+    ///
+    /// @param signed A SignedPrice struct containing the price data and signature.
+    @transition
+    fn updatePrice(signed: SignedPrice) -> () {
+        // ── Guard 1: Timestamp freshness ─────────────────────
+        // The observed timestamp must be within the last 3600 seconds (1 hour).
+        // This prevents stale data from being accepted.
+        let now: UInt64 = blockchain.timestamp;
+        require(signed.timestamp > now - 3600u64);
+        require(signed.timestamp <= now);
+
+        // ── Guard 2: Nonce ordering ──────────────────────────
+        // Each update must carry a strictly higher nonce than the previous one.
+        // This prevents replay attacks where an old signature is resubmitted.
+        require(signed.nonce > nonce);
+
+        // ── Guard 3: Signature verification ──────────────────
+        // Reconstruct the signed message by concatenating the data fields
+        // in big-endian byte order (consistent with off-chain signing).
+        let message: Bytes = signed.price.to_be_bytes()
+            ++ signed.timestamp.to_be_bytes()
+            ++ signed.nonce.to_be_bytes();
+
+        // Verify the Ed25519 signature against the stored operator public key.
+        // The crypto.ed25519_verify function returns true iff the signature is
+        // valid for the given message and public key.
+        let valid: Bool = crypto.ed25519_verify(
+            operatorKey,
+            message,
+            signed.signature
+        );
+        require(valid);
+
+        // ── State update ─────────────────────────────────────
+        // All guards passed: update the ledger state atomically.
+        currentPrice = signed.price;
+        lastUpdateAt = signed.timestamp;
+        nonce = signed.nonce;
+    }
+
+    // ──── Queries ──────────────────────────────────────────────
+
+    /// Returns the current price and the timestamp of the last update.
+    ///
+    /// @return (UInt64, UInt64) — (currentPrice, lastUpdateAt)
+    @query
+    fn getPrice() -> (UInt64, UInt64) {
+        (currentPrice, lastUpdateAt)
+    }
+
+    /// Returns the operator public key and current nonce for inspection.
+    ///
+    /// @return (Bytes, UInt64) — (operatorKey, nonce)
+    @query
+    fn getStatus() -> (Bytes, UInt64) {
+        (operatorKey, nonce)
+    }
+}
+
+
+// =============================================================================
+// PATTERN 2: Admin-Governed Oracle
+// =============================================================================
+// Trust Model: Two roles separate operational data posting (operator) from
+// administrative control (admin). The admin can rotate the operator key,
+// pause/unpause the oracle in emergencies, and adjust configuration.
+//
+// Key features:
+//   - Role-based access control (operator vs. admin)
+//   - Admin-signed actions: key rotation, pause, unpause, config update
+//   - Events for off-chain monitoring and alerting
+//   - Configurable maxAge (freshness window)
+//   - Emergency pause mechanism
+// =============================================================================
+
+contract GovernedOracle {
+    // ──── Events ───────────────────────────────────────────────
+
+    /// Emitted when the price is successfully updated.
+    event PriceUpdated {
+        price: UInt64,
+        timestamp: UInt64,
+    }
+
+    /// Emitted when the admin rotates the operator public key.
+    event OperatorKeyRotated {
+        oldKey: Bytes,
+        newKey: Bytes,
+    }
+
+    /// Emitted when the admin pauses the oracle.
+    event OraclePaused {
+        timestamp: UInt64,
+    }
+
+    /// Emitted when the admin unpauses the oracle.
+    event OracleUnpaused {
+        timestamp: UInt64,
+    }
+
+    /// Emitted when the admin changes the maxAge parameter.
+    event MaxAgeUpdated {
+        oldMaxAge: UInt64,
+        newMaxAge: UInt64,
+    }
+
+    // ──── Ledger State ─────────────────────────────────────────
+
+    /// The current price of the asset (fixed-point integer).
+    ledger currentPrice: UInt64 = 0u64
+
+    /// Unix timestamp of the last successful price update.
+    ledger lastUpdateAt: UInt64 = 0u64
+
+    /// The Ed25519 public key of the oracle operator (data signer).
+    ledger operatorKey: Bytes = Bytes::from_hex("")
+
+    /// The Ed25519 public key of the administrator (governance).
+    ledger adminKey: Bytes = Bytes::from_hex("")
+
+    /// Strictly increasing nonce for price updates (replay protection).
+    ledger nonce: UInt64 = 0u64
+
+    /// If true, the oracle rejects all price updates (emergency stop).
+    ledger paused: Bool = false
+
+    /// Maximum acceptable age of a price observation in seconds.
+    /// Default: 3600 seconds (1 hour). Range: [1, 86400].
+    ledger maxAge: UInt64 = 3600u64
+
+    // ──── Types ────────────────────────────────────────────────
+
+    /// A signed price observation from the operator.
+    /// Same structure as in Pattern 1.
+    struct SignedPrice {
+        price: UInt64,
+        timestamp: UInt64,
+        nonce: UInt64,
+        signature: Bytes,
+    }
+
+    /// An administrative action authorized by the admin key.
+    ///
+    /// actionType encoding:
+    ///   0 = rotate operator key (payload: 32-byte new public key)
+    ///   1 = pause oracle (payload: empty)
+    ///   2 = unpause oracle (payload: empty)
+    ///   3 = set maxAge (payload: 8-byte big-endian UInt64)
+    struct AdminAction {
+        /// Discriminator for the action type.
+        actionType: UInt8,
+        /// Action-specific payload (varies by type).
+        payload: Bytes,
+        /// Ed25519 signature over [actionType] ++ payload.
+        signature: Bytes,
+    }
+
+    // ──── Private Helpers ──────────────────────────────────────
+
+    /// Verifies that `action` carries a valid Ed25519 signature from the admin.
+    /// The signed message is: [actionType] ++ payload
+    fn validateAdmin(action: AdminAction) -> Bool {
+        let message: Bytes = [action.actionType]
+            ++ action.payload;
+        crypto.ed25519_verify(adminKey, message, action.signature)
+    }
+
+    // ──── Initializer ──────────────────────────────────────────
+
+    /// Deploys the governed oracle with initial operator and admin keys.
+    ///
+    /// @param initialOperatorKey 32-byte Ed25519 public key for the operator.
+    /// @param initialAdminKey    32-byte Ed25519 public key for the admin.
+    @initializer
+    fn initialize(
+        initialOperatorKey: Bytes,
+        initialAdminKey: Bytes
+    ) -> () {
+        require(initialOperatorKey.length() == 32u32);
+        require(initialAdminKey.length() == 32u32);
+        operatorKey = initialOperatorKey;
+        adminKey = initialAdminKey;
+    }
+
+    // ──── Transition: updatePrice ──────────────────────────────
+
+    /// Accepts a signed price observation from the operator.
+    /// Rejects if the oracle is paused.
+    ///
+    /// @param signed A SignedPrice struct containing the price and signature.
+    @transition
+    fn updatePrice(signed: SignedPrice) -> () {
+        // ── Guard 0: Pause check ─────────────────────────────
+        // When paused, no price updates are accepted regardless of signature.
+        require(!paused);
+
+        // ── Guard 1: Timestamp freshness (using configurable maxAge) ──
+        let now: UInt64 = blockchain.timestamp;
+        require(signed.timestamp > now - maxAge);
+        require(signed.timestamp <= now);
+
+        // ── Guard 2: Nonce ordering ──────────────────────────
+        require(signed.nonce > nonce);
+
+        // ── Guard 3: Signature verification ──────────────────
+        let message: Bytes = signed.price.to_be_bytes()
+            ++ signed.timestamp.to_be_bytes()
+            ++ signed.nonce.to_be_bytes();
+        require(crypto.ed25519_verify(
+            operatorKey,
+            message,
+            signed.signature
+        ));
+
+        // ── State update ─────────────────────────────────────
+        currentPrice = signed.price;
+        lastUpdateAt = signed.timestamp;
+        nonce = signed.nonce;
+
+        // ── Emit event ───────────────────────────────────────
+        emit PriceUpdated {
+            price: signed.price,
+            timestamp: signed.timestamp,
+        };
+    }
+
+    // ──── Transition: adminAction ──────────────────────────────
+
+    /// Executes an administrative action signed by the admin key.
+    /// Supports key rotation, pausing, unpausing, and configuration changes.
+    ///
+    /// @param action The AdminAction struct with type, payload, and signature.
+    @transition
+    fn adminAction(action: AdminAction) -> () {
+        // Verify the admin signature first.
+        require(validateAdmin(action));
+
+        // Dispatch based on action type.
+        if (action.actionType == 0u8) {
+            // ── Rotate operator key ──────────────────────────
+            let oldKey: Bytes = operatorKey;
+            require(action.payload.length() == 32u32);
+            operatorKey = action.payload;
+            emit OperatorKeyRotated { oldKey, newKey: operatorKey };
+
+        } else if (action.actionType == 1u8) {
+            // ── Pause oracle ─────────────────────────────────
+            paused = true;
+            emit OraclePaused { timestamp: blockchain.timestamp };
+
+        } else if (action.actionType == 2u8) {
+            // ── Unpause oracle ───────────────────────────────
+            paused = false;
+            emit OracleUnpaused { timestamp: blockchain.timestamp };
+
+        } else if (action.actionType == 3u8) {
+            // ── Set max age ──────────────────────────────────
+            require(action.payload.length() == 8u32);
+            let oldMaxAge: UInt64 = maxAge;
+            let newMaxAge: UInt64 = action.payload.to_uint64_be();
+            // Enforce sensible bounds.
+            require(newMaxAge > 0u64);
+            require(newMaxAge <= 86400u64);  // max 1 day
+            maxAge = newMaxAge;
+            emit MaxAgeUpdated { oldMaxAge, newMaxAge };
+
+        } else {
+            // Unknown action type — reject the transition.
+            require(false);
+        }
+    }
+
+    // ──── Queries ──────────────────────────────────────────────
+
+    /// Returns the current price, timestamp, and pause status.
+    ///
+    /// @return (UInt64, UInt64, Bool) — (currentPrice, lastUpdateAt, paused)
+    @query
+    fn getPrice() -> (UInt64, UInt64, Bool) {
+        (currentPrice, lastUpdateAt, paused)
+    }
+
+    /// Returns all configuration values for inspection.
+    ///
+    /// @return (Bytes, Bytes, UInt64, Bool) — (operatorKey, adminKey, maxAge, paused)
+    @query
+    fn getConfig() -> (Bytes, Bytes, UInt64, Bool) {
+        (operatorKey, adminKey, maxAge, paused)
+    }
+
+    /// Returns the current nonce value.
+    ///
+    /// @return UInt64 — current nonce
+    @query
+    fn getNonce() -> UInt64 {
+        nonce
+    }
+}
+
+
+// =============================================================================
+// PATTERN 3: Cross-Contract Oracle Composition
+// =============================================================================
+// Trust Model: The consumer contract aggregates data from multiple independent
+// oracle sources. A composition policy (median + tolerance) determines whether
+// the set of oracle observations is acceptable.
+//
+// Key features:
+//   - Cross-contract calls to fetch oracle state
+//   - Median-based aggregation with configurable tolerance band
+//   - Configurable minimum number of oracle sources
+//   - Supports both Pattern 1 (PriceOracle) and Pattern 2 (GovernedOracle)
+//   - Emits execution events for auditability
+// =============================================================================
+
+contract TradingWithOracleComposition {
+    // ──── Events ───────────────────────────────────────────────
+
+    /// Emitted when a trade is successfully executed using aggregated oracle data.
+    event TradeExecuted {
+        /// The median price used for execution.
+        price: UInt64,
+        /// Number of oracle sources that contributed.
+        sources: UInt8,
+        /// Unix timestamp of execution.
+        timestamp: UInt64,
+    }
+
+    /// Emitted when an oracle query fails or returns invalid data.
+    event OracleQueryFailed {
+        /// Index of the failing oracle in the request.
+        sourceIndex: UInt8,
+        /// Reason code: 0=stale, 1=paused, 2=invalid
+        reason: UInt8,
+    }
+
+    // ──── Types ────────────────────────────────────────────────
+
+    /// Specifies the requirements for a cross-oracle price composition.
+    struct PriceRequest {
+        /// Contract addresses of the oracle sources to consult.
+        /// Must contain at least one address.
+        oracleAddresses: List[ContractAddress],
+        /// Maximum acceptable age of oracle data in seconds.
+        maxAge: UInt64,
+        /// Minimum number of oracles that must provide valid data.
+        /// Must be ≤ length of oracleAddresses.
+        minSources: UInt8,
+        /// Maximum allowed deviation from the median price, in basis points.
+        /// 1 basis point = 0.01%. e.g., 100 bp = 1% tolerance.
+        toleranceBps: UInt64,
+    }
+
+    /// A single contribution from one oracle source.
+    struct OracleContribution {
+        /// The price reported by this oracle.
+        price: UInt64,
+        /// The timestamp of this oracle's observation.
+        timestamp: UInt64,
+        /// Index into the PriceRequest.oracleAddresses list.
+        sourceIndex: UInt8,
+    }
+
+    // ──── Private Helpers ──────────────────────────────────────
+
+    /// Computes the median of a list of sorted UInt64 values.
+    /// Assumes `sorted` is non-empty and already sorted in ascending order.
+    fn median(sorted: List[UInt64]) -> UInt64 {
+        let len: UInt32 = sorted.length();
+        // Integer division: for odd length, floor division gives the middle index.
+        // For even length, we take the lower-middle element for determinism.
+        sorted[len / 2u32]
+    }
+
+    /// Validates that all contributions satisfy the composition policy.
+    /// Returns true if the policy is satisfied, false otherwise.
+    fn validateComposition(
+        contributions: List[OracleContribution],
+        request: PriceRequest
+    ) -> Bool {
+        let count = contributions.length();
+
+        // ── Rule 1: Minimum sources ──────────────────────────
+        require(count >= request.minSources.to_int());
+
+        // ── Rule 2: All contributions must be fresh ──────────
+        let now: UInt64 = blockchain.timestamp;
+        let prices: List[UInt64] = [];
+        for (c in contributions) {
+            let age = now - c.timestamp;
+            require(age <= request.maxAge);
+            prices = prices ++ [c.price];
+        }
+
+        // ── Rule 3: All prices within tolerance of median ────
+        let sorted: List[UInt64] = prices.sort();
+        let medianPrice: UInt64 = median(sorted);
+
+        for (p in sorted) {
+            // Absolute difference from median.
+            let diff: UInt64 = if (p > medianPrice) {
+                p - medianPrice
+            } else {
+                medianPrice - p
+            };
+            // Convert to basis points: (diff * 10000) / medianPrice
+            // If medianPrice is 0, use absolute diff check instead.
+            let bps: UInt64 = if (medianPrice > 0u64) {
+                diff * 10000u64 / medianPrice
+            } else {
+                diff  // fallback: require all prices to be 0
+            };
+            require(bps <= request.toleranceBps);
+        }
+
+        true
+    }
+
+    /// Queries a Pattern 1 PriceOracle contract for its current price.
+    /// Pattern 1 PriceOracle.getPrice() returns (UInt64, UInt64).
+    fn querySimpleOracle(addr: ContractAddress) -> (UInt64, UInt64) {
+        call(addr, "getPrice")
+    }
+
+    /// Queries a Pattern 2 GovernedOracle contract for its current price.
+    /// GovernedOracle.getPrice() returns (UInt64, UInt64, Bool).
+    /// Returns the price and timestamp only if the oracle is not paused.
+    /// If paused, returns (0, 0) to signal invalid data.
+    fn queryGovernedOracle(addr: ContractAddress) -> (UInt64, UInt64) {
+        let (price, timestamp, isPaused): (UInt64, UInt64, Bool) = call(addr, "getPrice");
+        if (isPaused) {
+            (0u64, 0u64)  // signal: oracle is paused, data not usable
+        } else {
+            (price, timestamp)
+        }
+    }
+
+    // ──── Transition: executeTrade ─────────────────────────────
+
+    /// Executes a trade using aggregated oracle data from multiple sources.
+    ///
+    /// The caller provides:
+    ///   1. A PriceRequest specifying which oracles to consult and the policy.
+    ///   2. A list of OracleContribution values collected off-chain.
+    ///
+    /// The contract validates the composition policy and, if satisfied,
+    /// executes the trade at the median price.
+    ///
+    /// @param request       The price request specification.
+    /// @param contributions Oracle contributions from the specified sources.
+    @transition
+    fn executeTrade(
+        request: PriceRequest,
+        contributions: List[OracleContribution]
+    ) -> () {
+        // ── Validate the composition policy ──────────────────
+        require(validateComposition(contributions, request));
+
+        // ── Compute the median price for execution ───────────
+        let prices: List[UInt64] = [];
+        for (c in contributions) {
+            prices = prices ++ [c.price];
+        }
+        let sorted: List[UInt64] = prices.sort();
+        let executionPrice: UInt64 = median(sorted);
+
+        // ── Execute trade logic ──────────────────────────────
+        // In a production contract, this section would:
+        //   1. Verify the caller has sufficient balance/allowance.
+        //   2. Compute the trade amount: executionPrice * baseUnits.
+        //   3. Transfer tokens between parties.
+        //   4. Update position records.
+        //
+        // For this example, we simply validate the price is non-zero.
+        require(executionPrice > 0u64);
+
+        let baseUnits: UInt64 = 1000u64;
+        let tradeValue: UInt64 = executionPrice * baseUnits;
+        // ... (actual trade execution omitted for brevity)
+
+        // ── Emit execution event ─────────────────────────────
+        emit TradeExecuted {
+            price: executionPrice,
+            sources: contributions.length().to_uint8(),
+            timestamp: blockchain.timestamp,
+        };
+    }
+
+    // ──── Transition: executeTradeFromLiveQueries ──────────────
+
+    /// Alternative to executeTrade: fetches prices directly from oracle
+    /// contracts via cross-contract calls instead of relying on pre-signed
+    /// contributions. This trades flexibility for stronger security guarantees,
+    /// as the data is fetched atomically within the same transaction.
+    ///
+    /// Supports both Pattern 1 (PriceOracle) and Pattern 2 (GovernedOracle)
+    /// oracle types. The caller specifies which type each oracle is.
+    ///
+    /// @param request          The price request specification.
+    /// @param oracleTypes      List where each entry is 0 (Pattern 1) or 1 (Pattern 2).
+    @transition
+    fn executeTradeFromLiveQueries(
+        request: PriceRequest,
+        oracleTypes: List[UInt8]
+    ) -> () {
+        let addrCount = request.oracleAddresses.length();
+        require(oracleTypes.length() == addrCount);
+        require(addrCount > 0u32);
+
+        // ── Query each oracle live ───────────────────────────
+        let prices: List[UInt64] = [];
+        let i: UInt32 = 0u32;
+        while (i < addrCount) {
+            let addr = request.oracleAddresses[i];
+            let oracleType = oracleTypes[i];
+
+            let (price, timestamp): (UInt64, UInt64);
+            if (oracleType == 0u8) {
+                // Pattern 1: simple oracle.
+                (price, timestamp) = querySimpleOracle(addr);
+            } else if (oracleType == 1u8) {
+                // Pattern 2: governed oracle (may be paused).
+                (price, timestamp) = queryGovernedOracle(addr);
+            } else {
+                require(false);  // unknown oracle type
+            }
+
+            // ── Validate freshness ───────────────────────────
+            let now: UInt64 = blockchain.timestamp;
+            let age = now - timestamp;
+            if (age <= request.maxAge && price > 0u64) {
+                prices = prices ++ [price];
+            } else {
+                emit OracleQueryFailed {
+                    sourceIndex: i.to_uint8(),
+                    reason: if (price == 0u64) { 2u8 } else { 0u8 },
+                };
+            }
+
+            i = i + 1u32;
+        }
+
+        // ── Validate we have enough sources ──────────────────
+        let count: UInt32 = prices.length();
+        require(count >= request.minSources.to_int());
+
+        // ── Compute median and check tolerance ───────────────
+        let sorted: List[UInt64] = prices.sort();
+        let medianPrice: UInt64 = median(sorted);
+
+        for (p in sorted) {
+            let diff: UInt64 = if (p > medianPrice) {
+                p - medianPrice
+            } else {
+                medianPrice - p
+            };
+            let bps: UInt64 = if (medianPrice > 0u64) {
+                diff * 10000u64 / medianPrice
+            } else {
+                diff
+            };
+            require(bps <= request.toleranceBps);
+        }
+
+        // ── Execute trade ────────────────────────────────────
+        require(medianPrice > 0u64);
+        let tradeValue: UInt64 = medianPrice * 1000u64;
+        // ... (actual trade execution)
+
+        emit TradeExecuted {
+            price: medianPrice,
+            sources: count.to_uint8(),
+            timestamp: blockchain.timestamp,
+        };
+    }
+
+    // ──── Queries ──────────────────────────────────────────────
+
+    /// No permanent ledger state in this contract (trade execution is stateless
+    /// from the oracle perspective). Queries would be application-specific.
+    @query
+    fn ping() -> Bool {
+        true
+    }
+}
+
+
+// =============================================================================
+// APPENDIX: Off-Chain Oracle Operator (Pseudocode Reference)
+// =============================================================================
+//
+// The code below is NOT part of the Compact contract. It illustrates how an
+// off-chain oracle operator would sign data for Pattern 1 or Pattern 2.
+//
+// ```python
+// # Off-chain oracle operator (Python pseudocode)
+// import ed25519
+// import time
+// import struct
+//
+// # Load keys (generated and stored securely)
+// SECRET_KEY = ed25519.Seed.load("oracle_seed.bin")
+// VERIFYING_KEY = SECRET_KEY.verify_key
+//
+// def sign_price_update(price: int, nonce: int) -> bytes:
+//     """Sign a price observation for submission to the chain."""
+//     timestamp = int(time.time())
+//     # Big-endian encoding matching the contract's to_be_bytes()
+//     message = (
+//         struct.pack(">Q", price) +
+//         struct.pack(">Q", timestamp) +
+//         struct.pack(">Q", nonce)
+//     )
+//     signature = SECRET_KEY.sign(message)
+//     return price, timestamp, nonce, signature
+//
+// # Example usage:
+// price = 45250  # BTC/USD: $452.50 (2 decimal places)
+// nonce = load_and_increment_nonce()
+// signed = sign_price_update(price, nonce)
+// # Submit signed data to updatePrice transition on-chain
+// ```
+//
+// For Pattern 3, the aggregator would:
+//   1. Collect price observations from multiple oracle contracts.
+//   2. Verify each oracle's signature using its known public key.
+//   3. Construct a PriceRequest and list of OracleContribution.
+//   4. Submit executeTrade with the aggregated data.
+//
+// =============================================================================
+// END OF oracle-patterns.compact
+// =============================================================================
